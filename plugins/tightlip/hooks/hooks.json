@@ -1,5 +1,6 @@
 {
   "description": "tightlip: redact secrets in tool output and block credential dumps",
+  "modules": ["./register.ts"],
   "hooks": {
     "SessionStart": [
       {
