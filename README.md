@@ -8,11 +8,12 @@ A Claude Code plugin that keeps secrets out of the model's context. Named after 
 |---|---|
 | `SessionStart` | Names new sessions after the folder, e.g. `my-backend 10-04 16:15`, so Claude Code doesn't send your first prompt to a small model to generate a title. That request runs before any hook can block it. |
 | `UserPromptSubmit` | Blocks prompts that contain a secret. Right after the final gate trips, the next prompt is also blocked once, as a reminder. |
-| `PreToolUse` | Denies commands and file reads that are certain to expose secrets: `env`, `echo $DB_PASSWORD`, `gh auth token`, `kubectl get secret -o yaml`, `~/.ssh/id_*`, `~/.aws/credentials`… Also denies any Write/Edit/Bash/MCP call that contains a `[REDACTED:...]` placeholder, so placeholders never overwrite real values. |
+| `PreToolUse` | Asks you to confirm before commands and file reads that expose secrets. Certain to: `env`, `echo $DB_PASSWORD`, `gh auth token`, `kubectl get secret -o yaml`, `~/.ssh/id_*`, `~/.aws/credentials`… May: `.env` files, shell history, `*.tfvars`/`*.tfstate`, `docker inspect`, `docker compose config`, `terraform output`, `heroku config`, `helm get values`, `ps e`… The dialog says why. If you allow it, the output is still redacted. With `strict` on, the first kind is denied outright; in `bypassPermissions`/`dontAsk` mode, where nobody is asked, it is denied too. Also denies any Write/Edit/Bash/MCP call that contains a `[REDACTED:...]` placeholder, so placeholders never overwrite real values. |
 | `PostToolUse` | Redacts secrets in every tool's output via `updatedToolOutput`, keeping the JSON shape intact. |
 | `PostToolBatch` | Final gate before each model request. If any result still holds a secret (usually output of a failed command, which hooks can't rewrite), it stops the turn and tells you where the secret is. |
+| `session.append` (mod) | On Claude Code versions with function hooks (mods), a second layer in `hooks/register.ts` redacts every row before the model reads it: failed command output, `@` attachments and your own `!` commands included. It hands the `PostToolBatch` gate the redacted results, so the turn goes on instead of stopping. Older versions ignore it and keep the command hooks alone. |
 
-The plugin only runs hooks and adds nothing to the model's context, so it costs no tokens. Requires Claude Code ≥ 2.1.121 and Python ≥ 3.8 (standard library only).
+The plugin only runs hooks and adds nothing to the model's context, so it costs no tokens. Requires Claude Code ≥ 2.1.121 and Python ≥ 3.8 (standard library only). The mod layer needs a Claude Code version with function hooks (tested on 2.1.296) and the plugin install; the standalone install has the command hooks only.
 
 ## Install
 
@@ -40,7 +41,8 @@ When developing the plugin you can install straight from a clone: `claude plugin
 |---|---|---|
 | `name_sessions` | on | Name sessions after the folder (see limitation 2) |
 | `quiet` | off | Don't show a status line each time something is redacted |
-| `block_dotenv` | off | Deny reading `.env` files instead of redacting them (`.env.example` is still allowed) |
+| `block_dotenv` | off | Deny reading `.env` files instead of asking first (`.env.example` is still allowed) |
+| `strict` | off | Deny commands that are certain to print secrets instead of asking first |
 | `allow_regex` | empty | Values that fully match this regex are never redacted, e.g. test fixtures |
 
 **3. Releasing (maintainers):** bump `version` in `plugins/tightlip/.claude-plugin/plugin.json` and push. Users don't get a new release unless the version changes. They update with `claude plugin update tightlip@vntrungld`, or by enabling auto-update under `/plugin` → Marketplaces.
@@ -85,12 +87,13 @@ python3 standalone/install.py --dry-run   # preview settings.json after the merg
 python3 standalone/install.py
 ```
 
-The script copies the hook to `~/.claude/hooks/` and merges its config (including the deny rules above) into `~/.claude/settings.json`, keeping your existing hooks and writing a backup first. In this mode options are environment variables: `TIGHTLIP_QUIET=1`, `TIGHTLIP_BLOCK_DOTENV=1`, `TIGHTLIP_NAME_SESSIONS=0`, `TIGHTLIP_ALLOW_REGEX=...`, `TIGHTLIP_DISABLE=1`. Use one install method, not both.
+The script copies the hook to `~/.claude/hooks/` and merges its config (including the deny rules above) into `~/.claude/settings.json`, keeping your existing hooks and writing a backup first. In this mode options are environment variables: `TIGHTLIP_QUIET=1`, `TIGHTLIP_BLOCK_DOTENV=1`, `TIGHTLIP_STRICT=1`, `TIGHTLIP_NAME_SESSIONS=0`, `TIGHTLIP_ALLOW_REGEX=...`, `TIGHTLIP_DISABLE=1`. Use one install method, not both.
 
 ## Testing
 
 ```bash
-python3 -m unittest discover -v tests                                       # 39 tests
+python3 -m unittest discover -v tests                                       # 43 tests
+claude plugin test plugins/tightlip                                         # mod layer, 7 tests
 echo 'DB_PASSWORD=abc123xyz' | python3 plugins/tightlip/scripts/tightlip.py --filter
 ```
 
@@ -115,9 +118,9 @@ Run over laravel/framework, express, the Python standard library and npm package
 
 ## Limitations
 
-1. **Output of failed commands.** Hooks can't rewrite it, only stop the turn before it's sent. The content stays in the conversation, and if you just keep chatting the model will see it, so use `/rewind` (Esc Esc) to go back before that turn. The block message says where the secret is (command, or file and line such as `config/.env.prod:12`) so you can review it, but never the value itself.
+1. **Output of failed commands.** With the mod layer it is redacted like any other output. Without it (older Claude Code, standalone install), command hooks can't rewrite it, only stop the turn before it's sent. The content stays in the conversation, and if you just keep chatting the model will see it, so use `/rewind` (Esc Esc) to go back before that turn. The block message says where the secret is (command, or file and line such as `config/.env.prod:12`) so you can review it, but never the value itself.
 2. **Session titles.** With `name_sessions` on, sessions are named after the folder and time instead of a model-written summary. With it off, each session's first prompt is sent before hooks can block it.
-3. **`@` attachments and your own `!` commands bypass hooks.** The output of `! cat .env` goes straight into the conversation unredacted. For `@` files, see the deny rules above.
+3. **`@` attachments and your own `!` commands bypass command hooks.** The mod layer redacts both. Without it, the output of `! cat .env` goes straight into the conversation unredacted; for `@` files, see the deny rules above. Either way the transcript file on disk keeps the original in a tool result's structured record (`toolUseResult`) and an attachment's payload, which the model doesn't read.
 4. **Regexes have limits.** These get through: values printed without their variable name (e.g. `cut -d= -f2 .env`), base64-encoded secrets, tokens with unusual formats. Add your own formats to `FORMAT_RULES` in `scripts/tightlip.py`.
 5. **Hooks only change what the model sees.** Commands still run for real, and OpenTelemetry (if enabled) still records the original output.
 6. **The model could edit the plugin files via Bash.** For a hard guarantee, an admin force-enables the plugin in managed settings and turns on `allowManagedHooksOnly`.

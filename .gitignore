@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .env
 .env.*
+# written by Claude Code when it loads the mod layer
+plugins/tightlip/tsconfig.json
+plugins/tightlip/.claude-plugin/types/

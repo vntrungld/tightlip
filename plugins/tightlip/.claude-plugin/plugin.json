@@ -1,6 +1,6 @@
 {
   "name": "tightlip",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "Keeps secrets out of Claude's context: redacts keys, tokens and passwords in tool output, blocks credential dumps, and stops before an unredactable result reaches the model.",
   "author": {
     "name": "Lam Duc"
@@ -22,7 +22,13 @@
     "block_dotenv": {
       "type": "boolean",
       "title": "Block .env reads",
-      "description": "Deny reading .env files instead of redacting their values. .env.example stays readable.",
+      "description": "Deny reading .env files instead of asking first. .env.example stays readable.",
+      "default": false
+    },
+    "strict": {
+      "type": "boolean",
+      "title": "Deny credential dumps",
+      "description": "Deny commands that are certain to print secrets (env dumps, gh auth token, ~/.ssh/id_*...) instead of asking you first.",
       "default": false
     },
     "name_sessions": {

@@ -8,9 +8,12 @@ One script handles five hook events, dispatched on ``hook_event_name``:
                       send the first prompt to a small model to generate a title
                       (that request runs before UserPromptSubmit can block it).
 
-  PreToolUse          Deny commands and file reads that dump credentials wholesale
-                      (env dumps, `gh auth token`, `kubectl get secret -o yaml`,
-                      ~/.ssh/id_*, ...). Deny tool inputs that contain a
+  PreToolUse          Ask the user before commands and file reads that dump
+                      credentials wholesale (env dumps, `gh auth token`,
+                      `kubectl get secret -o yaml`, ~/.ssh/id_*, ...) or may print
+                      secrets the redactor could miss (.env files, shell history,
+                      `docker inspect`, `terraform output`, ...); with `strict`,
+                      deny the first kind instead. Deny tool inputs that contain a
                       [REDACTED:...] placeholder, so a placeholder can never be
                       written back over a real secret.
   PostToolUse         Redact secrets in every tool result via `updatedToolOutput`.
@@ -28,7 +31,8 @@ Requirements: Claude Code >= 2.1.121, Python >= 3.8, standard library only.
 Options. Installed as a plugin, set them in /config (plugin options); installed
 standalone, set the environment variable in the shell that launches `claude`:
   quiet          TIGHTLIP_QUIET=1           no status line when something is redacted
-  block_dotenv   TIGHTLIP_BLOCK_DOTENV=1    deny reading .env files instead of redacting
+  block_dotenv   TIGHTLIP_BLOCK_DOTENV=1    deny reading .env files instead of asking
+  strict         TIGHTLIP_STRICT=1          deny credential dumps instead of asking
   allow_regex    TIGHTLIP_ALLOW_REGEX=...   values fully matching this are never redacted
   name_sessions  TIGHTLIP_NAME_SESSIONS=0   keep Claude Code's generated session titles
                  TIGHTLIP_DISABLE=1         turn the hook off
@@ -50,7 +54,7 @@ import time
 import urllib.parse
 from collections import Counter
 
-VERSION = "1.0.7"
+VERSION = "1.0.8"
 
 PLACEHOLDER_RE = re.compile(r"\[REDACTED:[a-z0-9-]+:[0-9a-f]{8}\]")
 
@@ -616,6 +620,18 @@ CRED_DIRS = ("/.ssh", "/.aws", "/.gnupg", "/.password-store", "/.kube", "/.confi
 DOTENV_RE = re.compile(r"(?:^|/)\.env(?:\.[\w.-]+)?$")
 DOTENV_SAFE_RE = re.compile(r"\.(?:example|sample|template|dist|defaults?)$")
 
+# Files that often hold secrets in forms the redactor may miss (history lines,
+# state dumps, odd formats): reading them asks the user first.
+RISKY_PATH_RES = [re.compile(p) for p in (
+    r"/\.(?:bash|zsh|sh|ksh|psql|mysql|sqlite|python|node_repl|rediscli|irb)_history$",
+    r"/\.zhistory$", r"/\.local/share/fish/fish_history$",
+    r"\.tfvars(?:\.json)?$", r"\.tfstate(?:\.backup)?$",
+    r"(?:^|/)(?:secrets?|credentials?)(?:[._-][^/]*)?\.(?:ya?ml|json|toml|ini|txt|xml|properties|conf)$",
+    r"(?:^|/)[^/]*service[-_]?account[^/]*\.json$",
+    r"/config/master\.key$", r"(?:^|/)[^/]+\.key$",
+    r"/\.npmrc$", r"/\.yarnrc(?:\.yml)?$", r"/\.m2/settings\.xml$", r"/\.gradle/gradle\.properties$",
+)]
+
 READERS = {
     "cat", "bat", "batcat", "less", "more", "most", "head", "tail", "nl", "tac", "xxd", "od",
     "hexdump", "strings", "base64", "grep", "egrep", "fgrep", "rg", "ag", "ack", "awk", "gawk",
@@ -639,6 +655,10 @@ SECRET_CLI_MSG = (
     "substitution so the value never reaches the output (e.g. `GH_TOKEN=$(gh auth token) gh api user`), "
     "or pipe it into a command that reads it from stdin (`... | docker login --password-stdin`)."
 )
+RISKY_CLI_MSG = (
+    "Blocked by tightlip: `%s` may print secrets (environment values, state, config). Ask the user "
+    "if something in its output is needed."
+)
 K8S_SECRET_MSG = (
     "Blocked by tightlip: `kubectl get secret` with -o yaml/json/jsonpath prints base64-encoded "
     "secret values, which the redactor can't recognise. `kubectl describe secret <name>` shows the "
@@ -648,6 +668,9 @@ CRED_FILE_MSG = (
     "Blocked by tightlip: %s is a credential file. Ask the user if something in it is needed. "
     "Safer alternatives: `ssh-add -l` (SSH keys), `kubectl config get-contexts` (kubeconfig), "
     "`aws configure list-profiles` (AWS), `gh auth status` (GitHub CLI)."
+)
+RISKY_FILE_MSG = (
+    "Blocked by tightlip: %s often holds secrets. Ask the user if something in it is needed."
 )
 DOTENV_MSG = (
     "Blocked by tightlip: reading .env files is disabled by the user's tightlip settings. "
@@ -665,6 +688,27 @@ PLACEHOLDER_CMD_MSG = (
     "(e.g. \"$GITHUB_TOKEN\") or ask the user."
 )
 
+# Shown to the user in the confirmation dialog (Claude Code doesn't pass an
+# "ask" reason to the model), so in Vietnamese like the other user messages.
+ASK_LEAK_MSG = (
+    "tightlip: %s sẽ in secret ra output. Output vẫn được che trước khi tới model, nhưng "
+    "giá trị có định dạng lạ có thể lọt. Chỉ cho phép nếu bạn thật sự cần."
+)
+ASK_RISKY_MSG = (
+    "tightlip: %s có thể in secret ra output. Output vẫn được che trước khi tới model, nhưng "
+    "giá trị có định dạng lạ có thể lọt."
+)
+
+
+class Verdict(object):
+    """What PreToolUse decided about one tool call.
+    level: "placeholder" or "blocked" (always denied), "leak" (asked, or denied with
+    `strict`), "risky" (asked). model: the reason the model reads on a deny.
+    label: what the call does, for the user's confirmation dialog."""
+
+    def __init__(self, level, model, label=""):
+        self.level, self.model, self.label = level, model, label
+
 
 def normalize_path(path, cwd):
     path = path.replace("\\", "/")
@@ -674,15 +718,21 @@ def normalize_path(path, cwd):
     return posixpath.normpath(path)
 
 
-def credential_path_reason(path, cwd):
+def credential_path_verdict(path, cwd):
     p = normalize_path(path, cwd)
+    leak = Verdict("leak", CRED_FILE_MSG % path, "đọc file credential %s" % path)
     for rx in CRED_PATH_RES:
         if rx.search(p):
-            return CRED_FILE_MSG % path
+            return leak
     if os.path.basename(p) == "auth.json" and os.path.exists(os.path.join(os.path.dirname(p), "composer.json")):
-        return CRED_FILE_MSG % path  # project-level composer auth.json
-    if flag("block_dotenv") and DOTENV_RE.search(p) and not DOTENV_SAFE_RE.search(p):
-        return DOTENV_MSG
+        return leak  # project-level composer auth.json
+    if DOTENV_RE.search(p) and not DOTENV_SAFE_RE.search(p):
+        if flag("block_dotenv"):
+            return Verdict("blocked", DOTENV_MSG)
+        return Verdict("risky", RISKY_FILE_MSG % path, "đọc file %s" % path)
+    for rx in RISKY_PATH_RES:
+        if rx.search(p):
+            return Verdict("risky", RISKY_FILE_MSG % path, "đọc file %s" % path)
     return None
 
 
@@ -834,6 +884,47 @@ def secret_cli(argv):
     return None
 
 
+def risky_cli(argv):
+    """Return a short label if argv may print secrets the redactor could miss, else None."""
+    a = [x.lower() for x in argv]
+    head = posixpath.basename(a[0])
+    sub = [x for x in a[1:] if not x.startswith("-")]
+
+    if head in ("docker", "podman", "nerdctl"):
+        if sub[:1] == ["inspect"] or sub[:2] in (["container", "inspect"], ["service", "inspect"]):
+            return head + " inspect"
+        if sub[:1] == ["compose"] and "config" in sub[1:]:
+            return head + " compose config"
+    if head == "docker-compose" and "config" in sub:
+        return "docker-compose config"
+    if head in ("terraform", "tofu", "terragrunt"):
+        if sub[:1] in (["output"], ["show"]) or sub[:2] in (["state", "pull"], ["state", "show"]):
+            return "%s %s" % (head, " ".join(sub[:2] if sub[:1] == ["state"] else sub[:1]))
+    if head == "heroku" and sub[:1] in (["config"], ["config:get"]):
+        return "heroku " + sub[0]
+    if head == "netlify" and sub[:1] in (["env:list"], ["env:get"]):
+        return "netlify " + sub[0]
+    if head == "helm" and sub[:1] == ["get"] and sub[1:2] in (["values"], ["all"], ["manifest"]):
+        return "helm get " + sub[1]
+    if head in ("kubectl", "oc") and "get" in a \
+            and any(re.fullmatch(r"(?:[\w.-]+,)*(?:configmaps?|cm)(?:/[\w.-]+)?(?:,[\w.-]+)*", x) for x in a):
+        fmt = None
+        for j, x in enumerate(a):
+            if x in ("-o", "--output") and j + 1 < len(a):
+                fmt = a[j + 1]
+            elif x.startswith(("-o=", "--output=")):
+                fmt = x.split("=", 1)[1]
+            elif x.startswith("-o") and len(x) > 2:
+                fmt = x[2:]
+        if fmt and not fmt.startswith(("name", "wide")):
+            return "kubectl get configmap -o " + fmt.split("=")[0]
+    if head == "ps" and len(a) > 1 and not a[1].startswith("-") and "e" in a[1]:
+        return "ps " + a[1]  # BSD-style `e` prints each process's environment
+    if head in ("history", "fc") and (head == "history" or "-l" in a):
+        return head
+    return None
+
+
 NAMES_ONLY_RE = re.compile(
     r"(?:cut\b.*-d\s*=.*-f\s*1\b|cut\b.*-f\s*1\b.*-d\s*=|awk\b.*-F\s*=.*\$1\b|sed\b.*s/=\.\*//|wc\b|sort\b.*-u)"
 )
@@ -841,8 +932,11 @@ _VAR_REF_RE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})")
 
 
 def check_command(cmd, cwd):
+    """Verdict for a shell command, or None. A "leak" in any segment wins over a
+    "risky" one, so the dialog names the worst thing the command does."""
     if PLACEHOLDER_RE.search(cmd):
-        return PLACEHOLDER_CMD_MSG
+        return Verdict("placeholder", PLACEHOLDER_CMD_MSG)
+    risky = None
     segments = [(strip_wrappers(a), c) for a, c in split_segments(cmd)]
     for idx, (argv, consumed) in enumerate(segments):
         if not argv:
@@ -851,35 +945,41 @@ def check_command(cmd, cwd):
         if is_env_dump(argv):
             nxt = segments[idx + 1][0] if idx + 1 < len(segments) else []
             if not (consumed and nxt and NAMES_ONLY_RE.match(" ".join(nxt))):
-                return ENV_DUMP_MSG
+                return Verdict("leak", ENV_DUMP_MSG, "`%s` (in toàn bộ biến môi trường)" % " ".join(argv))
         if head in ("echo", "printf", "print") and not consumed:
             for arg in argv[1:]:
                 for m in _VAR_REF_RE.finditer(arg):
                     var = m.group(1) or m.group(2)
                     if is_sensitive_key(var, True):
-                        return SECRET_VAR_MSG % (var, var, var)
+                        return Verdict("leak", SECRET_VAR_MSG % (var, var, var), "`%s` (in giá trị $%s)" % (head, var))
         if head == "printenv" and not consumed:
             for var in argv[1:]:
                 if is_sensitive_key(var, True):
-                    return SECRET_VAR_MSG % (var, var, var)
+                    return Verdict("leak", SECRET_VAR_MSG % (var, var, var), "`printenv %s`" % var)
         label = secret_cli(argv)
         if label == "kubectl-secret":
-            return K8S_SECRET_MSG
+            return Verdict("leak", K8S_SECRET_MSG, "`kubectl get secret -o ...`")
         if label and not consumed:
-            return SECRET_CLI_MSG % label
+            return Verdict("leak", SECRET_CLI_MSG % label, "`%s`" % label)
         if label and consumed and "--password-stdin" not in cmd and "--with-token" not in cmd \
                 and not re.search(r"(?<![2&])>{1,2}\s*\S", cmd):
-            return SECRET_CLI_MSG % label  # piped into something that would print it
+            return Verdict("leak", SECRET_CLI_MSG % label, "`%s`" % label)  # piped into something that prints it
         if head in READERS:
             for arg in argv[1:]:
                 if arg.startswith("-") and "/" not in arg:
                     continue
-                reason = credential_path_reason(arg, cwd)
-                if reason:
-                    return reason
+                v = credential_path_verdict(arg, cwd)
+                if v and v.level != "risky":
+                    return v
+                risky = risky or v
                 if head in ("grep", "egrep", "fgrep", "rg", "ag", "ack") and credential_dir(arg, cwd):
-                    return CRED_FILE_MSG % arg
-    return None
+                    return Verdict("leak", CRED_FILE_MSG % arg, "tìm trong thư mục credential %s" % arg)
+        # A pipe still shows the output at the end; only a redirect to a file hides it.
+        if not risky and not (consumed and re.search(r"(?<![2&])>{1,2}\s*\S", cmd)):
+            label = risky_cli(argv)
+            if label:
+                risky = Verdict("risky", RISKY_CLI_MSG % label, "`%s`" % label)
+    return risky
 
 
 def deny(reason):
@@ -887,6 +987,29 @@ def deny(reason):
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
         "permissionDecisionReason": reason,
+    }}
+
+
+# Modes where no one is asked: an "ask" would be approved or refused without the
+# user seeing it, so keep the old deny for credential dumps there.
+NO_PROMPT_MODES = ("bypassPermissions", "dontAsk")
+
+
+def decide(verdict, data):
+    """Turn a Verdict into the hook's output: deny, ask the user, or nothing."""
+    if verdict is None:
+        return None
+    if verdict.level in ("placeholder", "blocked"):
+        return deny(verdict.model)
+    if data.get("permission_mode") in NO_PROMPT_MODES:
+        return deny(verdict.model) if verdict.level == "leak" else None
+    if verdict.level == "leak" and flag("strict"):
+        return deny(verdict.model)
+    msg = ASK_LEAK_MSG if verdict.level == "leak" else ASK_RISKY_MSG
+    return {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "ask",
+        "permissionDecisionReason": msg % verdict.label,
     }}
 
 
@@ -928,17 +1051,14 @@ def on_pre_tool_use(data):
             return deny(PLACEHOLDER_WRITE_MSG)
         return None
     if tool in SHELL_TOOLS:
-        reason = check_command(ti.get("command") or "", cwd)
-        return deny(reason) if reason else None
+        return decide(check_command(ti.get("command") or "", cwd), data)
     if tool == "Read":
-        reason = credential_path_reason(ti.get("file_path") or "", cwd)
-        return deny(reason) if reason else None
+        return decide(credential_path_verdict(ti.get("file_path") or "", cwd), data)
     if tool == "Grep" and ti.get("path"):
         path = ti["path"]
         if credential_dir(path, cwd):
-            return deny(CRED_FILE_MSG % path)
-        reason = credential_path_reason(path, cwd)
-        return deny(reason) if reason else None
+            return decide(Verdict("leak", CRED_FILE_MSG % path, "tìm trong thư mục credential %s" % path), data)
+        return decide(credential_path_verdict(path, cwd), data)
     return None
 
 

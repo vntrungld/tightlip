@@ -378,20 +378,27 @@ class ShapeAndWalk(unittest.TestCase):
 
 
 class PreToolUse(unittest.TestCase):
-    def decide(self, tool, tool_input, env=None):
+    def decide(self, tool, tool_input, env=None, mode=None):
         old = dict(os.environ)
         os.environ.update(env or {})
+        payload = {"tool_name": tool, "tool_input": tool_input, "cwd": "/home/u/app"}
+        if mode:
+            payload["permission_mode"] = mode
         try:
-            out = sg.on_pre_tool_use({"tool_name": tool, "tool_input": tool_input, "cwd": "/home/u/app"})
+            out = sg.on_pre_tool_use(payload)
         finally:
             os.environ.clear()
             os.environ.update(old)
         return out and out["hookSpecificOutput"]["permissionDecision"]
 
-    def bash(self, cmd, env=None):
-        return self.decide("Bash", {"command": cmd}, env)
+    def bash(self, cmd, env=None, mode=None):
+        return self.decide("Bash", {"command": cmd}, env, mode)
 
-    def test_denied_commands(self):
+    LEAKING = ["env", "printenv", "env -0", "printenv -0", "env | grep -i aws", "export -p", "set",
+               "gh auth token", "gcloud auth print-access-token", "kubectl get secret db -o yaml",
+               "cat ~/.ssh/id_ed25519", "echo $DB_PASSWORD", "cat /proc/1/environ"]
+
+    def test_leaking_commands(self):
         for cmd in ["env", "printenv", "env -0", "printenv -0", "env | grep -i aws", "export -p", "set",
                     "gh auth token", "gh auth status --show-token", "gh auth token | cat",
                     "gcloud auth print-access-token", "aws configure get aws_secret_access_key",
@@ -405,10 +412,44 @@ class PreToolUse(unittest.TestCase):
                     "cat /proc/1/environ", "cat ~/.claude/.credentials.json",
                     "cd app && cat storage/oauth-private.key"]:
             with self.subTest(cmd=cmd):
-                self.assertEqual(self.bash(cmd), "deny")
+                self.assertEqual(self.bash(cmd), "ask")
+
+    def test_leaking_commands_are_denied_when_nobody_is_asked(self):
+        for cmd in self.LEAKING:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.bash(cmd, {"TIGHTLIP_STRICT": "1"}), "deny")
+                self.assertEqual(self.bash(cmd, mode="bypassPermissions"), "deny")
+                self.assertEqual(self.bash(cmd, mode="dontAsk"), "deny")
+
+    def test_ask_reason_names_the_command_for_the_user(self):
+        out = sg.on_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": "gh auth token"}, "cwd": "/a"})
+        reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("`gh auth token`", reason)
+        self.assertIn("tightlip", reason)
+
+    def test_risky_commands(self):
+        for cmd in ["cat .env", "head -3 config/.env.production", "docker inspect app",
+                    "docker inspect app | jq '.[0].Config.Env'", "docker compose config",
+                    "docker-compose -f prod.yml config", "terraform output -json", "tofu show",
+                    "terraform state pull", "heroku config -a myapp", "helm get values api",
+                    "kubectl get configmap app -o yaml", "kubectl get cm -ojson", "ps auxe", "ps eww 42",
+                    "history", "fc -l 1", "cat ~/.zsh_history", "tail ~/.bash_history",
+                    "cat infra/prod.tfvars", "cat terraform.tfstate", "cat config/secrets.yml",
+                    "cat gcp-service-account.json", "cat ~/.npmrc", "cat config/master.key"]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.bash(cmd), "ask")
+                self.assertEqual(self.bash(cmd, {"TIGHTLIP_STRICT": "1"}), "ask")
+                self.assertIsNone(self.bash(cmd, mode="bypassPermissions"))
+
+    def test_a_leak_outranks_a_risky_segment(self):
+        out = sg.on_pre_tool_use({"tool_name": "Bash", "cwd": "/a",
+                                  "tool_input": {"command": "cat .env && gh auth token"}})
+        self.assertIn("sẽ in secret", out["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_allowed_commands(self):
-        for cmd in ["printenv HOME", "env | cut -d= -f1", "env FOO=1 npm test", "cat .env",
+        for cmd in ["printenv HOME", "env | cut -d= -f1", "env FOO=1 npm test", "cat .env.example",
+                    "docker inspect app > /tmp/inspect.json", "docker ps", "terraform plan",
+                    "heroku config:set FOO=1", "kubectl get configmap", "ps aux", "ps -ef",
                     "GH_TOKEN=$(gh auth token) gh api user",
                     "aws ecr get-login-password | docker login --password-stdin 123.dkr.ecr.aws",
                     "gh auth token > /tmp/t", "kubectl get secrets", "kubectl describe secret db",
@@ -425,13 +466,15 @@ class PreToolUse(unittest.TestCase):
                                      {"TIGHTLIP_BLOCK_DOTENV": "1"}), "deny")
         self.assertIsNone(self.decide("Read", {"file_path": "/home/u/app/.env.example"},
                                       {"TIGHTLIP_BLOCK_DOTENV": "1"}))
-        self.assertIsNone(self.decide("Read", {"file_path": "/home/u/app/.env"}))
+        self.assertEqual(self.decide("Read", {"file_path": "/home/u/app/.env"}), "ask")
 
     def test_read_and_grep_tools(self):
         home = os.path.expanduser("~")
-        self.assertEqual(self.decide("Read", {"file_path": home + "/.aws/credentials"}), "deny")
-        self.assertEqual(self.decide("Read", {"file_path": home + "/.docker/config.json"}), "deny")
-        self.assertEqual(self.decide("Grep", {"pattern": "x", "path": home + "/.ssh"}), "deny")
+        self.assertEqual(self.decide("Read", {"file_path": home + "/.aws/credentials"}), "ask")
+        self.assertEqual(self.decide("Read", {"file_path": home + "/.docker/config.json"}), "ask")
+        self.assertEqual(self.decide("Grep", {"pattern": "x", "path": home + "/.ssh"}), "ask")
+        self.assertEqual(self.decide("Read", {"file_path": home + "/.aws/credentials"}, mode="dontAsk"), "deny")
+        self.assertEqual(self.decide("Read", {"file_path": "/home/u/app/terraform.tfstate"}), "ask")
         self.assertIsNone(self.decide("Read", {"file_path": "/home/u/app/config/database.php"}))
 
     def test_placeholder_cannot_be_written_back(self):
@@ -530,9 +573,13 @@ class Handlers(unittest.TestCase):
         self.assertNotIn("systemMessage", run_hook(resp, {"CLAUDE_PLUGIN_OPTION_QUIET": "true"}))
         self.assertIsNone(run_hook(resp, {"CLAUDE_PLUGIN_OPTION_ALLOW_REGEX": DB_PW}))
         read = {"hook_event_name": "PreToolUse", "tool_name": "Read", "cwd": "/a", "tool_input": {"file_path": "/a/.env"}}
-        self.assertIsNone(run_hook(read, {"CLAUDE_PLUGIN_OPTION_BLOCK_DOTENV": "false"}))
+        self.assertEqual(run_hook(read, {"CLAUDE_PLUGIN_OPTION_BLOCK_DOTENV": "false"})
+                         ["hookSpecificOutput"]["permissionDecision"], "ask")
         out = run_hook(read, {"CLAUDE_PLUGIN_OPTION_BLOCK_DOTENV": "true"})
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        dump = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": "/a", "tool_input": {"command": "env"}}
+        self.assertEqual(run_hook(dump, {"CLAUDE_PLUGIN_OPTION_STRICT": "true"})
+                         ["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_disable_and_garbage_input(self):
         payload = {"hook_event_name": "UserPromptSubmit", "prompt": SAMPLES["github-token"]}
