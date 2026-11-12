@@ -11,7 +11,7 @@ Plugin Claude Code giúp model không thấy secret. Tên lấy từ *tight-lipp
 | `PreToolUse` | Hỏi bạn xác nhận trước khi chạy lệnh hoặc đọc file làm lộ secret. Chắc chắn lộ: `env`, `echo $DB_PASSWORD`, `gh auth token`, `kubectl get secret -o yaml`, `~/.ssh/id_*`, `~/.aws/credentials`... Có thể lộ: file `.env`, lịch sử shell, `*.tfvars`/`*.tfstate`, `docker inspect`, `docker compose config`, `terraform output`, `heroku config`, `helm get values`, `ps e`... Hộp xác nhận ghi rõ lý do. Nếu bạn cho chạy, output vẫn được che. Khi bật `strict`, nhóm chắc chắn lộ bị chặn luôn. Ở chế độ `bypassPermissions`/`dontAsk`, nơi không ai được hỏi, nhóm này cũng bị chặn. Đồng thời chặn mọi Write/Edit/Bash/MCP có chứa placeholder `[REDACTED:...]`. |
 | `PostToolUse` | Che secret trong output của mọi tool bằng `updatedToolOutput`. Cấu trúc JSON giữ nguyên. |
 | `PostToolBatch` | Chốt chặn cuối trước mỗi request lên model. Nếu kết quả nào còn secret (thường là output của lệnh bị lỗi, loại hook không sửa được), nó dừng vòng lặp. |
-| `session.append` (mod) | Trên các bản Claude Code có function hook (mod), lớp thứ hai trong `hooks/register.ts` che secret ở mọi dòng trước khi model đọc, kể cả output của lệnh bị lỗi, file gắn bằng `@` và lệnh `!` bạn tự chạy. Nó đưa kết quả đã che cho chốt chặn `PostToolBatch`, nên phiên chạy tiếp thay vì bị dừng. Các bản cũ bỏ qua lớp này và chỉ dùng command hook. |
+| `session.append` (mod) | Trên các bản Claude Code có function hook (mod), lớp thứ hai trong `hooks/register.ts` che secret ở mọi dòng trước khi model đọc, kể cả output của lệnh bị lỗi, file gắn bằng `@` và lệnh `!` bạn tự chạy. Nó đưa kết quả đã che cho chốt chặn `PostToolBatch`, nên phiên chạy tiếp thay vì bị dừng. Khi `PreToolUse` hỏi, mod thay hộp thoại của Claude Code bằng một pane giống [Blast Radius](https://github.com/anthropics/claude-code-playground/tree/main/claude-code/mods/blast-radius): lệnh sẽ làm lộ gì, **tên** (không bao giờ là giá trị) các secret trong file hoặc môi trường, và hai nút **1: Vẫn chạy** / **2: Huỷ** (con trỏ mặc định ở Huỷ; không trả lời trong 10 phút thì huỷ). Ngôn ngữ theo bạn: cài đặt `language` của Claude Code, nếu không có thì theo ngôn ngữ prompt gần nhất, cuối cùng là `$LANG` (tiếng Việt hoặc tiếng Anh). Terminal hẹp hơn khoảng 144 cột thì pane hiện ở dải phía trên ô nhập. Các bản cũ bỏ qua lớp này và chỉ dùng command hook. |
 
 Plugin chỉ chạy hook, không thêm gì vào context của model, nên không tốn token. Cần Claude Code ≥ 2.1.121 và Python ≥ 3.8 (chỉ dùng thư viện chuẩn). Lớp mod cần bản Claude Code có function hook (đã thử trên 2.1.296) và phải cài dạng plugin. Cách cài không qua plugin chỉ có command hook.
 
@@ -92,8 +92,8 @@ Script này copy hook vào `~/.claude/hooks/`, merge cấu hình (gồm cả cá
 ## Kiểm tra
 
 ```bash
-python3 -m unittest discover -v tests                                       # 43 test
-claude plugin test plugins/tightlip                                         # lớp mod, 7 test
+python3 -m unittest discover -v tests                                       # 45 test
+claude plugin test plugins/tightlip                                         # lớp mod, 12 test
 echo 'DB_PASSWORD=abc123xyz' | python3 plugins/tightlip/scripts/tightlip.py --filter
 ```
 

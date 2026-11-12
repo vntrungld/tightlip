@@ -595,6 +595,35 @@ class Handlers(unittest.TestCase):
         self.assertNotIn(DB_PW.encode(), proc.stdout)
         self.assertIn(b"DB_HOST=127.0.0.1", proc.stdout)
 
+    def check_cli(self, payload, env=None):
+        proc = subprocess.run([sys.executable, os.path.join(HERE, "tightlip.py"), "--check"],
+                              input=json.dumps(payload).encode(), capture_output=True,
+                              env={**os.environ, **(env or {})}, timeout=20)
+        self.assertNotIn(DB_PW.encode(), proc.stdout)  # names only, never values
+        return json.loads(proc.stdout)
+
+    def test_check_cli_lists_names_of_exposed_secrets(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, ".env"), "w") as f:
+            f.write(LARAVEL_ENV)
+        out = self.check_cli({"tool_name": "Bash", "tool_input": {"command": "cat .env"}, "cwd": d})
+        self.assertEqual((out["level"], out["kind"], out["subject"]), ("risky", "risky-file", ".env"))
+        self.assertIn("DB_PASSWORD", out["names"])
+        self.assertNotIn("DB_HOST", out["names"])
+        self.assertEqual(out["total"], len(out["names"]))
+        read = self.check_cli({"tool_name": "Read", "tool_input": {"file_path": os.path.join(d, ".env")}, "cwd": d})
+        self.assertEqual(read["names"], out["names"])
+
+    def test_check_cli_env_dump_and_misses(self):
+        out = self.check_cli({"tool_name": "Bash", "tool_input": {"command": "env"}, "cwd": "/a"},
+                             {"DB_PASSWORD": DB_PW, "PWD": "/home/u/app"})
+        self.assertEqual((out["level"], out["kind"]), ("leak", "env-dump"))
+        self.assertIn("DB_PASSWORD", out["names"])
+        self.assertNotIn("PWD", out["names"])
+        self.assertEqual(self.check_cli({"tool_name": "Bash", "tool_input": {"command": "docker inspect app"},
+                                         "cwd": "/a"})["kind"], "risky-cli")
+        self.assertIsNone(self.check_cli({"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": "/a"}))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,8 @@ standalone, set the environment variable in the shell that launches `claude`:
 
 CLI, for testing or piping:
   tightlip.py --filter < some.log      prints the input with secrets redacted
+  tightlip.py --check < call.json      what a tool call would expose, as JSON
+                                       (names only, never values; for the mod)
 """
 
 import hashlib
@@ -704,10 +706,12 @@ class Verdict(object):
     """What PreToolUse decided about one tool call.
     level: "placeholder" or "blocked" (always denied), "leak" (asked, or denied with
     `strict`), "risky" (asked). model: the reason the model reads on a deny.
-    label: what the call does, for the user's confirmation dialog."""
+    label: what the call does, for the user's confirmation dialog. kind and subject
+    (a path, variable or CLI) describe it for the mod's pane (`--check`)."""
 
-    def __init__(self, level, model, label=""):
+    def __init__(self, level, model, label="", kind="", subject="", file=""):
         self.level, self.model, self.label = level, model, label
+        self.kind, self.subject, self.file = kind, subject, file
 
 
 def normalize_path(path, cwd):
@@ -720,7 +724,7 @@ def normalize_path(path, cwd):
 
 def credential_path_verdict(path, cwd):
     p = normalize_path(path, cwd)
-    leak = Verdict("leak", CRED_FILE_MSG % path, "đọc file credential %s" % path)
+    leak = Verdict("leak", CRED_FILE_MSG % path, "đọc file credential %s" % path, "cred-file", path, p)
     for rx in CRED_PATH_RES:
         if rx.search(p):
             return leak
@@ -729,10 +733,10 @@ def credential_path_verdict(path, cwd):
     if DOTENV_RE.search(p) and not DOTENV_SAFE_RE.search(p):
         if flag("block_dotenv"):
             return Verdict("blocked", DOTENV_MSG)
-        return Verdict("risky", RISKY_FILE_MSG % path, "đọc file %s" % path)
+        return Verdict("risky", RISKY_FILE_MSG % path, "đọc file %s" % path, "risky-file", path, p)
     for rx in RISKY_PATH_RES:
         if rx.search(p):
-            return Verdict("risky", RISKY_FILE_MSG % path, "đọc file %s" % path)
+            return Verdict("risky", RISKY_FILE_MSG % path, "đọc file %s" % path, "risky-file", path, p)
     return None
 
 
@@ -945,25 +949,26 @@ def check_command(cmd, cwd):
         if is_env_dump(argv):
             nxt = segments[idx + 1][0] if idx + 1 < len(segments) else []
             if not (consumed and nxt and NAMES_ONLY_RE.match(" ".join(nxt))):
-                return Verdict("leak", ENV_DUMP_MSG, "`%s` (in toàn bộ biến môi trường)" % " ".join(argv))
+                return Verdict("leak", ENV_DUMP_MSG, "`%s` (in toàn bộ biến môi trường)" % " ".join(argv), "env-dump")
         if head in ("echo", "printf", "print") and not consumed:
             for arg in argv[1:]:
                 for m in _VAR_REF_RE.finditer(arg):
                     var = m.group(1) or m.group(2)
                     if is_sensitive_key(var, True):
-                        return Verdict("leak", SECRET_VAR_MSG % (var, var, var), "`%s` (in giá trị $%s)" % (head, var))
+                        return Verdict("leak", SECRET_VAR_MSG % (var, var, var), "`%s` (in giá trị $%s)" % (head, var),
+                                       "secret-var", var)
         if head == "printenv" and not consumed:
             for var in argv[1:]:
                 if is_sensitive_key(var, True):
-                    return Verdict("leak", SECRET_VAR_MSG % (var, var, var), "`printenv %s`" % var)
+                    return Verdict("leak", SECRET_VAR_MSG % (var, var, var), "`printenv %s`" % var, "secret-var", var)
         label = secret_cli(argv)
         if label == "kubectl-secret":
-            return Verdict("leak", K8S_SECRET_MSG, "`kubectl get secret -o ...`")
+            return Verdict("leak", K8S_SECRET_MSG, "`kubectl get secret -o ...`", "k8s-secret")
         if label and not consumed:
-            return Verdict("leak", SECRET_CLI_MSG % label, "`%s`" % label)
+            return Verdict("leak", SECRET_CLI_MSG % label, "`%s`" % label, "secret-cli", label)
         if label and consumed and "--password-stdin" not in cmd and "--with-token" not in cmd \
                 and not re.search(r"(?<![2&])>{1,2}\s*\S", cmd):
-            return Verdict("leak", SECRET_CLI_MSG % label, "`%s`" % label)  # piped into something that prints it
+            return Verdict("leak", SECRET_CLI_MSG % label, "`%s`" % label, "secret-cli", label)  # piped into something that prints it
         if head in READERS:
             for arg in argv[1:]:
                 if arg.startswith("-") and "/" not in arg:
@@ -973,12 +978,12 @@ def check_command(cmd, cwd):
                     return v
                 risky = risky or v
                 if head in ("grep", "egrep", "fgrep", "rg", "ag", "ack") and credential_dir(arg, cwd):
-                    return Verdict("leak", CRED_FILE_MSG % arg, "tìm trong thư mục credential %s" % arg)
+                    return Verdict("leak", CRED_FILE_MSG % arg, "tìm trong thư mục credential %s" % arg, "cred-dir", arg)
         # A pipe still shows the output at the end; only a redirect to a file hides it.
         if not risky and not (consumed and re.search(r"(?<![2&])>{1,2}\s*\S", cmd)):
             label = risky_cli(argv)
             if label:
-                risky = Verdict("risky", RISKY_CLI_MSG % label, "`%s`" % label)
+                risky = Verdict("risky", RISKY_CLI_MSG % label, "`%s`" % label, "risky-cli", label)
     return risky
 
 
@@ -1042,24 +1047,79 @@ def on_session_start(data):
     }}
 
 
-def on_pre_tool_use(data):
+def verdict_for(data):
+    """The Verdict for one tool call (PreToolUse input), or None."""
     tool = data.get("tool_name") or ""
     ti = data.get("tool_input") or {}
     cwd = data.get("cwd") or os.getcwd()
     if tool in WRITE_TOOLS or tool.startswith("mcp__"):
         if PLACEHOLDER_RE.search(json.dumps(ti, ensure_ascii=False)):
-            return deny(PLACEHOLDER_WRITE_MSG)
+            return Verdict("placeholder", PLACEHOLDER_WRITE_MSG)
         return None
     if tool in SHELL_TOOLS:
-        return decide(check_command(ti.get("command") or "", cwd), data)
+        return check_command(ti.get("command") or "", cwd)
     if tool == "Read":
-        return decide(credential_path_verdict(ti.get("file_path") or "", cwd), data)
+        return credential_path_verdict(ti.get("file_path") or "", cwd)
     if tool == "Grep" and ti.get("path"):
         path = ti["path"]
         if credential_dir(path, cwd):
-            return decide(Verdict("leak", CRED_FILE_MSG % path, "tìm trong thư mục credential %s" % path), data)
-        return decide(credential_path_verdict(path, cwd), data)
+            return Verdict("leak", CRED_FILE_MSG % path, "tìm trong thư mục credential %s" % path, "cred-dir", path)
+        return credential_path_verdict(path, cwd)
     return None
+
+
+def on_pre_tool_use(data):
+    return decide(verdict_for(data), data)
+
+
+_KV_KEY_RE = re.compile(r"""^\s*(?:export\s+)?["']?([A-Za-z_][\w.-]*)["']?\s*[:=]""")
+NAMES_MAX = 50
+
+
+def exposed_names(verdict):
+    """Names (never values) of what the call would expose: sensitive environment
+    variables for an env dump, keys whose value the redactor hides for a file."""
+    if verdict.kind == "env-dump":
+        names = []
+        for k, v in sorted(os.environ.items()):
+            if k.startswith(("TIGHTLIP_", "CLAUDE_PLUGIN_OPTION_")):
+                continue
+            r = Redactor()
+            r.redact_text("%s=%s" % (k, v))
+            if r.hits:
+                names.append(k)
+        return names
+    if verdict.kind == "secret-var":
+        return [verdict.subject]
+    if verdict.kind in ("cred-file", "risky-file"):
+        try:
+            if os.path.getsize(verdict.file) > 1024 * 1024:
+                return []
+            with open(verdict.file, "rb") as f:
+                text = f.read().decode("utf-8", "replace")
+        except (OSError, ValueError):
+            return []
+        names = []
+        for line in text.split("\n"):
+            m = _KV_KEY_RE.match(line)
+            if not m or m.group(1) in names:
+                continue
+            r = Redactor()
+            r.redact_text(line)
+            if r.hits:
+                names.append(m.group(1))
+        return names
+    return []
+
+
+def check(data):
+    """`--check`: what the mod's pane shows for a tool call, as JSON-ready data."""
+    v = verdict_for(data)
+    if v is None:
+        return None
+    names = exposed_names(v)
+    return {"level": v.level, "kind": v.kind, "subject": v.subject,
+            "names": names[:NAMES_MAX], "total": len(names)}
 
 
 def on_post_tool_use(data):
@@ -1224,6 +1284,13 @@ def main(argv):
     if len(argv) > 1 and argv[1] in ("--filter", "-f"):
         text = sys.stdin.buffer.read().decode("utf-8", "replace")
         sys.stdout.buffer.write(Redactor().redact_text(text).encode("utf-8"))
+        return 0
+    if len(argv) > 1 and argv[1] == "--check":
+        try:
+            data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
+        except ValueError:
+            data = {}
+        sys.stdout.write(json.dumps(check(data) if isinstance(data, dict) else None))
         return 0
     if len(argv) > 1 and argv[1] == "--version":
         print(VERSION)

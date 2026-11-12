@@ -11,7 +11,7 @@ A Claude Code plugin that keeps secrets out of the model's context. Named after 
 | `PreToolUse` | Asks you to confirm before commands and file reads that expose secrets. Certain to: `env`, `echo $DB_PASSWORD`, `gh auth token`, `kubectl get secret -o yaml`, `~/.ssh/id_*`, `~/.aws/credentials`… May: `.env` files, shell history, `*.tfvars`/`*.tfstate`, `docker inspect`, `docker compose config`, `terraform output`, `heroku config`, `helm get values`, `ps e`… The dialog says why. If you allow it, the output is still redacted. With `strict` on, the first kind is denied outright; in `bypassPermissions`/`dontAsk` mode, where nobody is asked, it is denied too. Also denies any Write/Edit/Bash/MCP call that contains a `[REDACTED:...]` placeholder, so placeholders never overwrite real values. |
 | `PostToolUse` | Redacts secrets in every tool's output via `updatedToolOutput`, keeping the JSON shape intact. |
 | `PostToolBatch` | Final gate before each model request. If any result still holds a secret (usually output of a failed command, which hooks can't rewrite), it stops the turn and tells you where the secret is. |
-| `session.append` (mod) | On Claude Code versions with function hooks (mods), a second layer in `hooks/register.ts` redacts every row before the model reads it: failed command output, `@` attachments and your own `!` commands included. It hands the `PostToolBatch` gate the redacted results, so the turn goes on instead of stopping. Older versions ignore it and keep the command hooks alone. |
+| `session.append` (mod) | On Claude Code versions with function hooks (mods), a second layer in `hooks/register.ts` redacts every row before the model reads it: failed command output, `@` attachments and your own `!` commands included. It hands the `PostToolBatch` gate the redacted results, so the turn goes on instead of stopping. When `PreToolUse` asks, the mod replaces Claude Code's dialog with a pane like [Blast Radius](https://github.com/anthropics/claude-code-playground/tree/main/claude-code/mods/blast-radius)'s: what the call would expose, the names (never the values) of the secrets in the file or environment, and **1: Proceed** / **2: Cancel** (Cancel has the focus; no answer in 10 minutes cancels). It follows your language: Claude Code's `language` setting, else the language of your last prompt, else `$LANG` (Vietnamese or English). In a terminal narrower than about 144 columns it draws in the band above the prompt. Older versions ignore it and keep the command hooks alone. |
 
 The plugin only runs hooks and adds nothing to the model's context, so it costs no tokens. Requires Claude Code ≥ 2.1.121 and Python ≥ 3.8 (standard library only). The mod layer needs a Claude Code version with function hooks (tested on 2.1.296) and the plugin install; the standalone install has the command hooks only.
 
@@ -92,8 +92,8 @@ The script copies the hook to `~/.claude/hooks/` and merges its config (includin
 ## Testing
 
 ```bash
-python3 -m unittest discover -v tests                                       # 43 tests
-claude plugin test plugins/tightlip                                         # mod layer, 7 tests
+python3 -m unittest discover -v tests                                       # 45 tests
+claude plugin test plugins/tightlip                                         # mod layer, 12 tests
 echo 'DB_PASSWORD=abc123xyz' | python3 plugins/tightlip/scripts/tightlip.py --filter
 ```
 
